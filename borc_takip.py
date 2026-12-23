@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 import json
 import os
 import sys
@@ -9,19 +9,18 @@ import csv
 import subprocess
 import threading
 import traceback
-import shutil
 import urllib.request
 import queue
+import webbrowser
 
 try:
     from plyer import notification as _plyer_notification
 except Exception:
     _plyer_notification = None
 
+APP_TITLE = "Borçlu Takip"
 DATA_FILE = "veriler.json"
 LOG_FILE = "hata_log.txt"
-INSTALL_FLAG = "kurulum_tamamlandi.flag"
-DEFAULT_INSTALL_DIR = r"C:\BorcTakip"
 ROWS_PER_PAGE = 20
 COLUMNS = [
     "Borçlu Adı Soyadı",
@@ -32,6 +31,9 @@ COLUMNS = [
     "Durum",
     "Notlar",
 ]
+WIDTHS = [26, 16, 13, 13, 13, 13, 30]
+DURUM_VALUES = ["Ödenmedi", "Ödendi"]
+WHATSAPP_NUMBER = "905000000000"  # Kendi numaranızı 90 ile, boşluksuz yazın
 
 TURKEY_CITIES = {
     "Adana": (37.0000, 35.3213),
@@ -63,6 +65,24 @@ WEATHER_CODES_TR = {
     63: "Orta Yağmurlu", 71: "Kar Yağışlı", 80: "Sağanak", 95: "Fırtına"
 }
 
+C = {
+    "bg": "#F4F5FA",
+    "card": "#FFFFFF",
+    "text": "#1F2A3D",
+    "muted": "#8A94A6",
+    "purple": "#7C3AED",
+    "purple_soft": "#F1ECFF",
+    "orange": "#FF9A24",
+    "blue": "#0B8CFF",
+    "pink": "#F0456B",
+    "red": "#E5484D",
+    "line": "#E6E8F0",
+    "head": "#FAFBFD",
+}
+FONT = "Segoe UI"
+
+
+# ---------------- yardımcı fonksiyonlar ----------------
 
 def get_app_dir():
     if getattr(sys, "frozen", False):
@@ -157,8 +177,28 @@ def build_year_range_schedule(day_of_month, start_year, end_year):
     return items
 
 
+def build_schedule_until(day_of_month, start_ref, end_year, end_month):
+    """start_ref'ten (dahil) itibaren, her ayın belirtilen gününde, end_year/end_month'a (dahil) kadar tarihler üretir."""
+    end_last = calendar.monthrange(end_year, end_month)[1]
+    end_date = datetime.date(end_year, end_month, end_last)
+    items = []
+    y, m = start_ref.year, start_ref.month
+    while True:
+        last = calendar.monthrange(y, m)[1]
+        d = datetime.date(y, m, min(day_of_month, last))
+        if d > end_date:
+            break
+        if d >= start_ref:
+            items.append((f"{d.year} {MONTH_NAMES_TR[m]} {d.day}", d.strftime("%d/%m/%Y")))
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return items
+
+
 def fetch_json_url(url, timeout=6):
-    req = urllib.request.Request(url, headers={"User-Agent": "BorcTakipApp/3.5"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BorcTakipApp/4.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -243,30 +283,8 @@ def compute_prayer_status(timings):
     return summary, ogle_note
 
 
-def fetch_league_matches(league_key):
-    league_ids = {
-        "Süper Lig": "4339",
-        "Ziraat Kupası": "4929",
-        "CL Ligi": "4480",
-        "UEFA Ligi": "4481",
-    }
-    lid = league_ids.get(league_key, "4339")
-    url = f"https://www.thesportsdb.com/api/v1/json/3/eventsnextleague.php?id={lid}"
-    try:
-        data = fetch_json_url(url, timeout=5)
-        events = data.get("events") or []
-        if not events:
-            return ["Bu hafta kayıtlı maç yok — en yakın fikstür bekleniyor."]
-        out = []
-        for ev in events[:3]:
-            home = ev.get("strHomeTeam", "")
-            away = ev.get("strAwayTeam", "")
-            dt = ev.get("dateEvent", "")
-            tm = (ev.get("strTime") or "")[:5]
-            out.append(f"{dt} {tm} • {home} - {away}".strip())
-        return out
-    except Exception:
-        return [f"{league_key}: Fikstür çevrimiçi alınamadı (en yakın maç takvimi kontrol edilecek)."]
+def default_rows():
+    return [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
 
 
 def load_store():
@@ -275,10 +293,7 @@ def load_store():
         "sections": {
             "Borçlular": {
                 "type": "table",
-                "pages": {
-                    f"Sayfa {i}": [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
-                    for i in range(1, 4)
-                },
+                "pages": {f"Sayfa {i}": default_rows() for i in range(1, 4)},
             }
         },
         "notifications_log": [],
@@ -299,8 +314,7 @@ def load_store():
                 return raw
     except Exception:
         try:
-            backup_path = os.path.join(get_app_dir(), "veriler_bozuk.json")
-            os.replace(path, backup_path)
+            os.replace(path, os.path.join(get_app_dir(), "veriler_bozuk.json"))
         except Exception:
             pass
     return default_store
@@ -317,31 +331,23 @@ def save_store(store):
 def send_desktop_notification(title, message):
     if _plyer_notification is not None:
         try:
-            _plyer_notification.notify(
-                title=title,
-                message=message,
-                app_name="Borçlu Takip",
-                timeout=10,
-            )
+            _plyer_notification.notify(title=title, message=message,
+                                       app_name=APP_TITLE, timeout=10)
             return True
         except Exception:
             pass
     return False
 
 
-def check_notifications(interactive_permission=False, parent=None):
-    if interactive_permission:
-        prompt_notification_permission_if_needed(parent=parent)
-
-    store = load_store()
-    sections = store.get("sections", {})
-    today = datetime.date.today()
+def collect_alerts(store, today=None):
+    """Ödeme tarihi bugün, 3 gün içinde veya gecikmiş olan kayıtların mesajlarını döndürür.
+    Mesaj biçimi: '<İsim Soyisim> <Türü> ödemesi bugün'"""
+    today = today or datetime.date.today()
     alerts = []
-
-    for _, sec_obj in sections.items():
+    for sec_obj in store.get("sections", {}).values():
         if not isinstance(sec_obj, dict) or sec_obj.get("type", "table") != "table":
             continue
-        for _, rows in sec_obj.get("pages", {}).items():
+        for rows in sec_obj.get("pages", {}).values():
             if not isinstance(rows, list):
                 continue
             for row in rows:
@@ -357,20 +363,19 @@ def check_notifications(interactive_permission=False, parent=None):
                 if not due:
                     continue
                 diff = (due - today).days
+                ad = " ".join(x for x in (isim, turu) if x) or "İsimsiz kayıt"
                 if diff == 0:
-                    if turu.lower() == "kiracı":
-                        alerts.append(f"{isim} ödemesi bugün")
-                    elif turu:
-                        alerts.append(f"{turu} - {isim} ödemesi bugün")
-                    else:
-                        alerts.append(f"{isim} ödemesi bugün")
+                    alerts.append(f"{ad} ödemesi bugün")
                 elif 0 < diff <= 3:
-                    etiket = f"{turu} - " if turu else ""
-                    alerts.append(f"{etiket}{isim} ödemesine {diff} gün kaldı")
+                    alerts.append(f"{ad} ödemesine {diff} gün kaldı")
                 elif diff < 0:
-                    etiket = f"{turu} - " if turu else ""
-                    alerts.append(f"{etiket}{isim} ödemesi {abs(diff)} gün gecikti")
+                    alerts.append(f"{ad} ödemesi {abs(diff)} gün gecikti")
+    return alerts
 
+
+def check_notifications(parent=None):
+    store = load_store()
+    alerts = collect_alerts(store)
     if alerts:
         now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
         logs = store.get("notifications_log", [])
@@ -378,7 +383,6 @@ def check_notifications(interactive_permission=False, parent=None):
             logs.insert(0, {"time": now_str, "msg": a})
         store["notifications_log"] = logs[:30]
         save_store(store)
-
         mesaj = "\n".join(alerts[:4])
         if len(alerts) > 4:
             mesaj += f"\n...ve {len(alerts) - 4} kayıt daha."
@@ -386,13 +390,41 @@ def check_notifications(interactive_permission=False, parent=None):
         if not ok and parent is not None:
             messagebox.showwarning("Bildirim", mesaj, parent=parent)
     elif parent is not None:
-        messagebox.showinfo("Bildirim Kontrolü", "Bugün veya yakın tarihte hatırlatılacak ödeme bulunamadı.", parent=parent)
+        messagebox.showinfo("Bildirim Kontrolü",
+                            "Bugün veya yakın tarihte hatırlatılacak ödeme bulunamadı.",
+                            parent=parent)
+    return alerts
+
+
+# ---------------- arayüz bileşenleri ----------------
+
+class ScrollFrame(tk.Frame):
+    def __init__(self, parent, bg):
+        super().__init__(parent, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0)
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.inner.bind("<Configure>",
+                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(win, width=e.width))
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def _wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
 
 
 class DatePickerDialog(tk.Toplevel):
-    def __init__(self, parent, current_value, on_select, on_bulk_insert=None):
+    """1) Takvimden tek tarih seçimi  2) Her ayın belirli günü + bitiş ayı/yılı"""
+
+    def __init__(self, parent, current_value, on_select, on_bulk_insert):
         super().__init__(parent)
-        self.title("Tarih Seç")
+        self.title("Ödeme Tarihi")
+        self.configure(bg=C["card"])
         self.resizable(False, False)
         self.transient(parent)
         self.on_select = on_select
@@ -400,27 +432,51 @@ class DatePickerDialog(tk.Toplevel):
 
         self.selected = parse_date_safe(current_value)
         base = self.selected or datetime.date.today()
-        self.year = base.year
-        self.month = base.month
+        self.year, self.month = base.year, base.month
 
-        nav = ttk.Frame(self, padding=6)
-        nav.pack(fill="x")
-        ttk.Button(nav, text="◀", width=3, command=lambda: self._shift(-1)).pack(side="left")
+        self.mode = tk.IntVar(value=1)
+        modes = tk.Frame(self, bg=C["card"])
+        modes.pack(fill="x", padx=16, pady=(14, 6))
+        for val, text in ((1, "1. Tarih seç"), (2, "2. Her ayın belirli günü")):
+            tk.Radiobutton(modes, text=text, variable=self.mode, value=val, command=self._switch,
+                           bg=C["card"], activebackground=C["card"], fg=C["text"],
+                           selectcolor=C["purple_soft"], font=(FONT, 10, "bold")).pack(side="left", padx=(0, 18))
+
+        self.cal_frame = tk.Frame(self, bg=C["card"])
+        self.rec_frame = tk.Frame(self, bg=C["card"])
+        self._build_calendar(self.cal_frame)
+        self._build_recurring(self.rec_frame, base)
+        self._switch()
+
+    def _switch(self):
+        if self.mode.get() == 1:
+            self.rec_frame.pack_forget()
+            self.cal_frame.pack(fill="both", padx=16, pady=(4, 14))
+        else:
+            self.cal_frame.pack_forget()
+            self.rec_frame.pack(fill="both", padx=16, pady=(4, 14))
+
+    # --- seçenek 1: takvim ---
+    def _build_calendar(self, parent):
+        nav = tk.Frame(parent, bg=C["card"])
+        nav.pack(fill="x", pady=(0, 6))
+        tk.Button(nav, text="◀", command=lambda: self._shift(-1), relief="flat", bg=C["purple_soft"],
+                  fg=C["purple"], bd=0, width=3, cursor="hand2").pack(side="left")
         self.title_var = tk.StringVar()
-        ttk.Label(nav, textvariable=self.title_var, width=20, anchor="center",
-                  font=("Segoe UI", 10, "bold")).pack(side="left", expand=True)
-        ttk.Button(nav, text="▶", width=3, command=lambda: self._shift(1)).pack(side="right")
-
-        self.grid_frame = ttk.Frame(self, padding=(6, 0, 6, 6))
+        tk.Label(nav, textvariable=self.title_var, bg=C["card"], fg=C["text"],
+                 font=(FONT, 11, "bold"), width=20).pack(side="left", expand=True)
+        tk.Button(nav, text="▶", command=lambda: self._shift(1), relief="flat", bg=C["purple_soft"],
+                  fg=C["purple"], bd=0, width=3, cursor="hand2").pack(side="right")
+        self.grid_frame = tk.Frame(parent, bg=C["card"])
         self.grid_frame.pack()
-
-        bottom = ttk.Frame(self, padding=6)
-        bottom.pack(fill="x")
-        ttk.Button(bottom, text="Bugün", command=self._pick_today).pack(side="left")
-        ttk.Button(bottom, text="Temizle", command=self._clear).pack(side="left", padx=4)
-        if on_bulk_insert is not None:
-            ttk.Button(bottom, text="Yıllık Tekrarla...", command=self._bulk).pack(side="right")
-
+        bottom = tk.Frame(parent, bg=C["card"])
+        bottom.pack(fill="x", pady=(8, 0))
+        tk.Button(bottom, text="Bugün", command=self._pick_today, relief="flat", bg=C["card"],
+                  fg=C["text"], highlightthickness=1, highlightbackground=C["line"], bd=0,
+                  cursor="hand2", padx=10).pack(side="left")
+        tk.Button(bottom, text="Temizle", command=self._clear, relief="flat", bg=C["card"],
+                  fg=C["red"], highlightthickness=1, highlightbackground=C["line"], bd=0,
+                  cursor="hand2", padx=10).pack(side="left", padx=6)
         self._render()
 
     def _shift(self, delta):
@@ -434,18 +490,19 @@ class DatePickerDialog(tk.Toplevel):
             w.destroy()
         self.title_var.set(f"{MONTH_NAMES_TR[self.month]} {self.year}")
         for c, name in enumerate(["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"]):
-            ttk.Label(self.grid_frame, text=name, width=4, anchor="center").grid(row=0, column=c)
+            tk.Label(self.grid_frame, text=name, bg=C["card"], fg=C["muted"],
+                     font=(FONT, 9, "bold"), width=4).grid(row=0, column=c, pady=2)
         weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(self.year, self.month)
         for r, week in enumerate(weeks, start=1):
             for c, day in enumerate(week):
                 if day == 0:
-                    ttk.Label(self.grid_frame, text="", width=4).grid(row=r, column=c)
+                    tk.Label(self.grid_frame, text="", bg=C["card"], width=4).grid(row=r, column=c)
                     continue
-                txt = str(day)
-                if self.selected == datetime.date(self.year, self.month, day):
-                    txt = f"[{day}]"
-                ttk.Button(self.grid_frame, text=txt, width=4,
-                           command=lambda d=day: self._choose(d)).grid(row=r, column=c, padx=1, pady=1)
+                is_sel = self.selected == datetime.date(self.year, self.month, day)
+                tk.Button(self.grid_frame, text=str(day), width=4, relief="flat", bd=0,
+                          bg=C["purple"] if is_sel else C["purple_soft"],
+                          fg="white" if is_sel else C["text"], cursor="hand2",
+                          command=lambda d=day: self._choose(d)).grid(row=r, column=c, padx=2, pady=2)
 
     def _choose(self, day):
         chosen = datetime.date(self.year, self.month, day)
@@ -460,158 +517,562 @@ class DatePickerDialog(tk.Toplevel):
         self.on_select("")
         self.destroy()
 
-    def _bulk(self):
-        from tkinter import simpledialog
-        base = self.selected or datetime.date.today()
-        day = simpledialog.askinteger("Yıllık Tekrarla", "Ayın kaçıncı günü? (1-31)",
-                                      parent=self, minvalue=1, maxvalue=31, initialvalue=base.day)
-        if day is None:
+    # --- seçenek 2: her ayın günü + bitiş ---
+    def _build_recurring(self, parent, base):
+        lbl = dict(bg=C["card"], fg=C["text"], font=(FONT, 10))
+        tk.Label(parent, text="Ayın kaçında ödeme yapılacak?", **lbl).grid(row=0, column=0, sticky="w", pady=6)
+        self.day_var = tk.StringVar(value=str(base.day))
+        tk.Spinbox(parent, from_=1, to=31, textvariable=self.day_var, width=6,
+                   font=(FONT, 10)).grid(row=0, column=1, sticky="w", padx=8)
+
+        end_m = (base.month - 1 + 12) % 12 + 1
+        end_y = base.year + (base.month - 1 + 12) // 12
+        tk.Label(parent, text="Hangi aya kadar?", **lbl).grid(row=1, column=0, sticky="w", pady=6)
+        self.end_month_var = tk.StringVar(value=MONTH_NAMES_TR[end_m])
+        ttk.Combobox(parent, values=MONTH_NAMES_TR[1:], textvariable=self.end_month_var,
+                     state="readonly", width=10).grid(row=1, column=1, sticky="w", padx=8)
+
+        tk.Label(parent, text="Hangi yıla kadar?", **lbl).grid(row=2, column=0, sticky="w", pady=6)
+        self.end_year_var = tk.StringVar(value=str(end_y))
+        tk.Spinbox(parent, from_=base.year - 1, to=base.year + 30, textvariable=self.end_year_var,
+                   width=6, font=(FONT, 10)).grid(row=2, column=1, sticky="w", padx=8)
+
+        tk.Label(parent,
+                 text="Başlangıç: bugün veya seçili tarihten sonraki ilk uygun ay.\n"
+                      "Örnek: 15 seçilip 2027 Mayıs seçilirse, 15 Ocak 2027'den 15 Mayıs 2027'ye kadar\n"
+                      "her ayın 15'i için ayrı ödeme kaydı oluşturulur.",
+                 bg=C["card"], fg=C["muted"], font=(FONT, 9), justify="left").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 10))
+        tk.Button(parent, text="Ödemeleri Oluştur ve Ekle", command=self._create_recurring,
+                  bg=C["purple"], fg="white", activebackground=C["purple"], activeforeground="white",
+                  relief="flat", bd=0, font=(FONT, 10, "bold"), cursor="hand2", padx=14, pady=6).grid(
+            row=4, column=0, columnspan=2, sticky="we")
+
+    def _create_recurring(self):
+        try:
+            day = int(self.day_var.get())
+            end_year = int(self.end_year_var.get())
+        except ValueError:
+            messagebox.showwarning("Uyarı", "Gün ve yıl sayı olmalıdır.", parent=self)
             return
-        y1 = simpledialog.askinteger("Yıllık Tekrarla", "Başlangıç yılı:",
-                                     parent=self, initialvalue=base.year)
-        if y1 is None:
+        if not 1 <= day <= 31:
+            messagebox.showwarning("Uyarı", "Gün 1 ile 31 arasında olmalıdır.", parent=self)
             return
-        y2 = simpledialog.askinteger("Yıllık Tekrarla", "Bitiş yılı:",
-                                     parent=self, initialvalue=base.year + 1)
-        if y2 is None:
+        name = self.end_month_var.get()
+        if name not in MONTH_NAMES_TR[1:]:
+            messagebox.showwarning("Uyarı", "Bitiş ayı seçiniz.", parent=self)
             return
-        if y2 - y1 > 30:
-            messagebox.showwarning("Yıllık Tekrarla", "En fazla 30 yıllık aralık eklenebilir.", parent=self)
+        end_month = MONTH_NAMES_TR.index(name)
+        start_ref = self.selected or datetime.date.today()
+        items = build_schedule_until(day, start_ref, end_year, end_month)
+        if not items:
+            messagebox.showwarning("Uyarı",
+                                   "Seçilen aralıkta ödeme oluşturulamadı.\nBitiş tarihi başlangıçtan önce olabilir.",
+                                   parent=self)
             return
-        self.on_bulk_insert(build_year_range_schedule(day, y1, y2))
+        if len(items) > 240:
+            messagebox.showwarning("Uyarı", "En fazla 240 ödeme tarihi eklenebilir.", parent=self)
+            return
+        if not messagebox.askyesno(
+                "Onay",
+                f"{len(items)} ödeme tarihi eklenecek.\nİlk: {items[0][1]}\nSon: {items[-1][1]}\n\nDevam edilsin mi?",
+                parent=self):
+            return
+        self.on_bulk_insert(items)
         self.destroy()
 
 
-WIDTHS = [26, 16, 13, 13, 13, 13, 34]
-DURUM_VALUES = ["", "Ödenmedi", "Ödendi"]
-
+# ---------------- ana uygulama ----------------
 
 class BorcTakipApp:
     def __init__(self, root):
         self.root = root
-        root.title("Borçlu Takip")
-        root.geometry("1220x780")
-        root.minsize(980, 560)
+        root.title(APP_TITLE)
+        root.geometry("1280x800")
+        root.minsize(1100, 680)
+        root.configure(bg=C["bg"])
+        try:
+            ttk.Style().theme_use("clam")
+        except tk.TclError:
+            pass
 
         self.store = load_store()
-        tables = [n for n, s in self.store["sections"].items()
-                  if isinstance(s, dict) and s.get("type", "table") == "table"]
-        if not tables:
-            self.store["sections"]["Borçlular"] = {
-                "type": "table",
-                "pages": {f"Sayfa {i}": [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
-                          for i in range(1, 4)},
-            }
-            tables = ["Borçlular"]
-        self.section_name = tables[0]
-        self.page_index = 0
-        self.cells = []
+        self._ensure_table_section()
+        self.current_section = self.table_names()[0]
+        self.city_var = tk.StringVar(value=self.store.get("city", "Karaman"))
+        self.weather_var = tk.StringVar(value="Hava durumu yükleniyor...")
+        self.prayer_var = tk.StringVar(value="Namaz vakitleri yükleniyor...")
+        self.page_var = tk.StringVar()
+        self.total_var = tk.StringVar()
+        self.status_var = tk.StringVar()
         self.timings = {}
         self.queue = queue.Queue()
+        self.view = "panel"
+        self.page_index = 0
+        self.cells = []
+        self.nav = {}
+        self.sections_expanded = True
 
-        self._build_ui()
-        self._show_page()
-        self._refresh_log()
+        self.sidebar = tk.Frame(root, bg=C["card"], width=240)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        self.main = tk.Frame(root, bg=C["bg"])
+        self.main.pack(side="left", fill="both", expand=True)
+
+        self._build_sidebar()
+        self._build_topbar()
+        self.body = tk.Frame(self.main, bg=C["bg"])
+        self.body.pack(fill="both", expand=True)
+        self.content = self.body
+
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.show_panel()
         self._load_info_async()
         self._poll_queue()
         self._tick_prayer()
         self._periodic_weather()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(800, self._startup_notifications)
 
-    # ---------- veri yardımcıları ----------
-    def _section(self):
-        sec = self.store["sections"][self.section_name]
+    # ----- veri erişimi -----
+    def _ensure_table_section(self):
+        if not self.table_names():
+            self.store["sections"]["Borçlular"] = {
+                "type": "table",
+                "pages": {f"Sayfa {i}": default_rows() for i in range(1, 4)},
+            }
+
+    def table_names(self):
+        return [n for n, s in self.store["sections"].items()
+                if isinstance(s, dict) and s.get("type", "table") == "table"]
+
+    def _section(self, name=None):
+        sec = self.store["sections"][name or self.current_section]
         sec.setdefault("pages", {})
         if not sec["pages"]:
-            sec["pages"]["Sayfa 1"] = [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
+            sec["pages"]["Sayfa 1"] = default_rows()
         return sec
 
-    def _page_names(self):
-        def key(name):
+    def _page_names(self, name=None):
+        def key(n):
             try:
-                return int(name.split()[-1])
+                return int(n.split()[-1])
             except ValueError:
                 return 10 ** 9
-        return sorted(self._section()["pages"].keys(), key=key)
+        return sorted(self._section(name)["pages"].keys(), key=key)
 
     def _current_page_name(self):
         names = self._page_names()
         self.page_index = max(0, min(self.page_index, len(names) - 1))
         return names[self.page_index]
 
-    def _sync_from_disk(self):
-        self.store = load_store()
-        self._refresh_log()
+    def _stats(self):
+        people = unpaid = 0
+        total = 0.0
+        for sec in self.table_names():
+            for name in self._page_names(sec):
+                for row in self._section(sec)["pages"][name]:
+                    if not any(str(row.get(c, "")).strip() for c in COLUMNS):
+                        continue
+                    if (row.get("Borçlu Adı Soyadı") or "").strip():
+                        people += 1
+                    if (row.get("Durum") or "").strip().lower() != "ödendi":
+                        unpaid += 1
+                        total += parse_amount_safe(row.get("Tutar (TL)"))
+        return people, unpaid, total
 
-    # ---------- arayüz ----------
-    def _build_ui(self):
-        try:
-            ttk.Style().theme_use("clam")
-        except tk.TclError:
-            pass
+    # ----- ortak arayüz yardımcıları -----
+    def _btn(self, parent, text, cmd, style="outline"):
+        if style == "primary":
+            bg, fg, hl = C["purple"], "white", C["purple"]
+        elif style == "danger":
+            bg, fg, hl = C["red"], "white", C["red"]
+        else:
+            bg, fg, hl = C["card"], C["text"], C["line"]
+        return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=bg,
+                         activeforeground=fg, relief="flat", bd=0, highlightthickness=1,
+                         highlightbackground=hl, highlightcolor=hl, font=(FONT, 9, "bold"),
+                         cursor="hand2", padx=12, pady=5)
 
-        top = ttk.Frame(self.root, padding=(8, 6))
+    def _clear_content(self, scroll=False):
+        for w in self.body.winfo_children():
+            w.destroy()
+        if scroll:
+            sf = ScrollFrame(self.body, C["bg"])
+            sf.pack(fill="both", expand=True)
+            holder = sf.inner
+        else:
+            holder = self.body
+        self.content = tk.Frame(holder, bg=C["bg"])
+        self.content.pack(fill="both", expand=True, padx=28, pady=(4, 16))
+
+    def _header(self, title, actions=(), subtitle=None):
+        row = tk.Frame(self.content, bg=C["bg"])
+        row.pack(fill="x", pady=(8, 6))
+        left = tk.Frame(row, bg=C["bg"])
+        left.pack(side="left")
+        tk.Label(left, text=title, bg=C["bg"], fg=C["text"], font=(FONT, 20, "bold")).pack(anchor="w")
+        if subtitle:
+            tk.Label(left, text=subtitle, bg=C["bg"], fg=C["muted"], font=(FONT, 10)).pack(anchor="w")
+        for text, cmd, style in reversed(list(actions)):
+            self._btn(row, text, cmd, style).pack(side="right", padx=(8, 0))
+
+    def _section_title(self, text, link_text=None, link_cmd=None):
+        row = tk.Frame(self.content, bg=C["bg"])
+        row.pack(fill="x", pady=(16, 6))
+        tk.Label(row, text=text, bg=C["bg"], fg=C["text"], font=(FONT, 15, "bold")).pack(side="left")
+        if link_text:
+            lk = tk.Label(row, text=f"{link_text}  ›", bg=C["bg"], fg=C["purple"],
+                          font=(FONT, 9, "bold"), cursor="hand2")
+            lk.pack(side="right")
+            lk.bind("<Button-1>", lambda e: link_cmd())
+
+    # ----- sol menü -----
+    def _caption(self, text, top=20):
+        tk.Label(self.sidebar, text=text, bg=C["card"], fg=C["muted"], font=(FONT, 8, "bold"),
+                 anchor="w").pack(fill="x", padx=24, pady=(top, 6))
+
+    def _nav_item(self, key, text, command, parent=None, indent=False, arrow=None):
+        parent = parent or self.sidebar
+        frame = tk.Frame(parent, bg=C["card"], cursor="hand2")
+        frame.pack(fill="x", padx=12, pady=2)
+        lbl = tk.Label(frame, text=text, bg=C["card"], fg=C["text"], font=(FONT, 10),
+                       anchor="w", cursor="hand2")
+        lbl.pack(side="left", fill="x", expand=True, padx=(28 if indent else 12, 0), pady=8)
+        parts = [frame, lbl]
+        if arrow is not None:
+            arr = tk.Label(frame, text=arrow, bg=C["card"], fg=C["muted"], font=(FONT, 10), cursor="hand2")
+            arr.pack(side="right", padx=12)
+            parts.append(arr)
+        for w in parts:
+            w.bind("<Button-1>", lambda e: command())
+        self.nav[key] = parts
+        return parts
+
+    def _set_nav(self, key):
+        for k, parts in self.nav.items():
+            if k == "sections_toggle":
+                continue
+            active = (k == key)
+            bg = C["purple_soft"] if active else C["card"]
+            fg = C["purple"] if active else C["text"]
+            for w in parts:
+                w.configure(bg=bg)
+                if isinstance(w, tk.Label) and w.cget("text") not in ("›", "▸", "▾"):
+                    w.configure(fg=fg)
+
+    def _build_sidebar(self):
+        logo = tk.Frame(self.sidebar, bg=C["card"])
+        logo.pack(fill="x", padx=24, pady=(26, 10))
+        tk.Label(logo, text="BORÇ TAKİP", bg=C["card"], fg=C["purple"], font=(FONT, 16, "bold")).pack(anchor="w")
+        tk.Label(logo, text="Site ödeme yönetimi", bg=C["card"], fg=C["muted"], font=(FONT, 8)).pack(anchor="w")
+        self._caption("ANA MENÜ", top=18)
+        self._nav_item("panel", "Panelim", self.nav_panel)
+        self._nav_item("sections_toggle", "Site Sakinleri", self._toggle_sections,
+                       arrow="▾" if self.sections_expanded else "▸")
+        self.sections_box = tk.Frame(self.sidebar, bg=C["card"])
+        self.sections_box.pack(fill="x")
+        self._build_sections_list()
+        self._nav_item("notifications", "Bildirimler", self.nav_notifications)
+        self._caption("DESTEK", top=24)
+        self._nav_item("whatsapp", "WhatsApp Destek", self.open_whatsapp)
+
+    def _build_sections_list(self):
+        for w in self.sections_box.winfo_children():
+            w.destroy()
+        self.nav = {k: v for k, v in self.nav.items()
+                    if not k.startswith("sec:") and k != "add_section"}
+        if self.sections_expanded:
+            for name in self.table_names():
+                self._nav_item(f"sec:{name}", name, lambda n=name: self.nav_section(n),
+                               parent=self.sections_box, indent=True)
+            self._nav_item("add_section", "+ Bölüm Ekle", self.nav_add_section,
+                           parent=self.sections_box, indent=True)
+        self._set_nav(self._view_key())
+
+    def _toggle_sections(self):
+        self.sections_expanded = not self.sections_expanded
+        arrow_parts = self.nav.get("sections_toggle")
+        if arrow_parts:
+            arrow_parts[-1].configure(text="▾" if self.sections_expanded else "▸")
+        self._build_sections_list()
+
+    def _view_key(self):
+        if self.view == "section":
+            return f"sec:{self.current_section}"
+        return self.view
+
+    def open_whatsapp(self):
+        webbrowser.open(f"https://wa.me/{WHATSAPP_NUMBER}")
+
+    # ----- üst çubuk -----
+    def _build_topbar(self):
+        bar = tk.Frame(self.main, bg=C["bg"])
+        bar.pack(fill="x", padx=28, pady=(18, 4))
+        tk.Label(bar, text="Şehir:", bg=C["bg"], fg=C["muted"], font=(FONT, 10)).pack(side="left")
+        city = ttk.Combobox(bar, textvariable=self.city_var, values=list(TURKEY_CITIES.keys()),
+                            state="readonly", width=14)
+        city.pack(side="left", padx=6)
+        city.bind("<<ComboboxSelected>>", lambda e: self._on_city_change())
+
+        self.avatar = tk.Canvas(bar, width=38, height=38, bg=C["bg"], highlightthickness=0)
+        self.avatar.create_oval(2, 2, 36, 36, fill=C["purple"], outline="")
+        self.avatar.create_text(19, 19, text="B", fill="white", font=(FONT, 11, "bold"))
+        self.avatar.pack(side="right")
+
+        self.bell_btn = tk.Button(bar, text="", command=self.nav_notifications, bg=C["card"],
+                                  fg=C["text"], relief="flat", bd=0, font=(FONT, 10, "bold"),
+                                  cursor="hand2", padx=14, pady=6, highlightthickness=1,
+                                  highlightbackground=C["line"])
+        self.bell_btn.pack(side="right", padx=12)
+        self._update_bell()
+
+    def _update_bell(self):
+        n = len(collect_alerts(self.store))
+        self.bell_btn.configure(text=f"Bildirimler ({n})")
+
+    # ----- görünümler: dışarıdan çağrılanlar (önce mevcut değişiklikleri kaydeder) -----
+    def nav_panel(self):
+        self._leave_view()
+        self.show_panel()
+
+    def nav_notifications(self):
+        self._leave_view()
+        self.show_notifications()
+
+    def nav_section(self, name):
+        self._leave_view()
+        self.current_section = name
+        self.page_index = 0
+        self.show_section()
+
+    def nav_add_page(self):
+        self._leave_view()
+        pages = self._section()["pages"]
+        n = len(pages) + 1
+        while f"Sayfa {n}" in pages:
+            n += 1
+        pages[f"Sayfa {n}"] = default_rows()
+        self.page_index = len(self._page_names()) - 1
+        self.show_section()
+
+    def nav_add_section(self):
+        self._leave_view()
+        name = simpledialog.askstring("Yeni Bölüm", "Bölüm adı (örn. A Blok, Kiracılar):", parent=self.root)
+        name = (name or "").strip()
+        if not name:
+            self._refresh_view()
+            return
+        if name in self.store["sections"]:
+            messagebox.showwarning("Uyarı", "Bu isimde bir bölüm zaten var.", parent=self.root)
+            self._refresh_view()
+            return
+        self.store["sections"][name] = {"type": "table", "pages": {"Sayfa 1": default_rows()}}
+        save_store(self.store)
+        self.current_section = name
+        self.page_index = 0
+        self._build_sections_list()
+        self.show_section()
+
+    def nav_delete_section(self, name):
+        self._leave_view()
+        if len(self.table_names()) <= 1:
+            messagebox.showwarning("Uyarı", "En az bir bölüm kalmalıdır.", parent=self.root)
+            self._refresh_view()
+            return
+        if not messagebox.askyesno("Bölümü Sil",
+                                   f"'{name}' bölümü ve içindeki tüm kayıtlar silinecek.\nDevam edilsin mi?",
+                                   parent=self.root):
+            self._refresh_view()
+            return
+        del self.store["sections"][name]
+        save_store(self.store)
+        self.current_section = self.table_names()[0]
+        self.page_index = 0
+        self._build_sections_list()
+        self.show_panel()
+
+    def _leave_view(self):
+        if self.view == "section" and self.cells:
+            self._save_current_page()
+        self._update_bell()
+
+    def _refresh_view(self):
+        if self.view == "notifications":
+            self.show_notifications()
+        elif self.view == "section":
+            self.show_section()
+        else:
+            self.show_panel()
+
+    # ----- Panelim -----
+    def show_panel(self):
+        self.view = "panel"
+        self._update_bell()
+        self._clear_content(scroll=True)
+        self._set_nav("panel")
+        self._header("Hoşgeldiniz", [("Bildirim Kontrolü", self.run_check, "primary")],
+                     subtitle="Borç takip paneli")
+
+        info = tk.Frame(self.content, bg=C["bg"])
+        info.pack(fill="x", pady=(4, 0))
+        tk.Label(info, textvariable=self.weather_var, bg=C["bg"], fg=C["muted"], font=(FONT, 10)).pack(side="left")
+        tk.Label(info, text="   •   ", bg=C["bg"], fg=C["muted"], font=(FONT, 10)).pack(side="left")
+        tk.Label(info, textvariable=self.prayer_var, bg=C["bg"], fg=C["muted"], font=(FONT, 10)).pack(side="left")
+
+        people, unpaid, total = self._stats()
+        alerts = collect_alerts(self.store)
+        first = self.table_names()[0]
+        cards = [
+            ("Kayıtlı Borçlu", str(people), "kişi", "Tüm bölümlerdeki kayıtlı kişi sayısı.",
+             "Tümünü Göster", lambda s=first: self.nav_section(s), C["purple"]),
+            ("Ödenmeyen Borç", str(unpaid), "adet", "Henüz ödenmemiş kayıt sayısı.",
+             "Tümünü Göster", lambda s=first: self.nav_section(s), C["orange"]),
+            ("Yaklaşan / Gecikmiş", str(len(alerts)), "adet",
+             "Bugün, 3 gün içinde veya gecikmiş ödemeler.", "Bildirimler", self.nav_notifications, C["blue"]),
+            ("Toplam Açık Tutar", format_tl(total), "", "Ödenmemiş tutarların toplamı.",
+             "", None, C["pink"]),
+        ]
+        grid = tk.Frame(self.content, bg=C["bg"])
+        grid.pack(fill="x", pady=(12, 0))
+        for i in range(2):
+            grid.columnconfigure(i, weight=1, uniform="stat")
+        for i, (title, value, unit, sub, link, cmd, color) in enumerate(cards):
+            card = self._stat_card(grid, title, value, unit, sub, link, cmd, color)
+            card.grid(row=i // 2, column=i % 2, sticky="nsew", padx=8, pady=8)
+
+        self._section_title("İşlemler")
+        acts = tk.Frame(self.content, bg=C["bg"])
+        acts.pack(fill="x")
+        for i in range(3):
+            acts.columnconfigure(i, weight=1, uniform="act")
+        actions = [
+            ("Bildirim Kontrolü", "Yaklaşan ve gecikmiş ödemeler için masaüstü bildirimi gönderir.",
+             self.run_check, C["blue"]),
+            ("Dışa Aktar (CSV)", "Tüm bölümlerdeki kayıtları tek bir dosyada indirir.",
+             lambda: self.export_csv(all_sections=True), C["orange"]),
+            ("Yeni Bölüm Ekle", "Sol menüden yeni bir site/blok bölümü oluşturun.",
+             self.nav_add_section, C["purple"]),
+        ]
+        for i, (title, desc, cmd, color) in enumerate(actions):
+            card = self._action_card(acts, title, desc, cmd, color)
+            card.grid(row=0, column=i, sticky="nsew", padx=8, pady=8)
+
+        self._section_title("Son Bildirimler", "Tümünü Göster", self.nav_notifications)
+        self._notification_table(self.content, self.store.get("notifications_log", [])[:6])
+
+    def _stat_card(self, parent, title, value, unit, sub, link, cmd, color):
+        card = tk.Frame(parent, bg=color, padx=22, pady=16)
+        top = tk.Frame(card, bg=color)
         top.pack(fill="x")
-        ttk.Label(top, text="Şehir:").pack(side="left")
-        self.city_var = tk.StringVar(value=self.store.get("city", "Karaman"))
-        city_box = ttk.Combobox(top, textvariable=self.city_var, values=list(TURKEY_CITIES.keys()),
-                                state="readonly", width=14)
-        city_box.pack(side="left", padx=(4, 14))
-        city_box.bind("<<ComboboxSelected>>", lambda e: self._on_city_change())
-        self.weather_var = tk.StringVar(value="Hava durumu yükleniyor...")
-        self.prayer_var = tk.StringVar(value="Namaz vakitleri yükleniyor...")
-        ttk.Label(top, textvariable=self.weather_var).pack(side="left", padx=6)
-        ttk.Label(top, textvariable=self.prayer_var).pack(side="left", padx=6)
+        tk.Label(top, text=title, bg=color, fg="white", font=(FONT, 11)).pack(side="left")
+        if link:
+            lk = tk.Label(top, text=link, bg=color, fg="white", font=(FONT, 9, "bold"), cursor="hand2")
+            lk.pack(side="right")
+            if cmd:
+                lk.bind("<Button-1>", lambda e: cmd())
+        val = tk.Frame(card, bg=color)
+        val.pack(fill="x", pady=(12, 4), anchor="w")
+        tk.Label(val, text=value, bg=color, fg="white", font=(FONT, 26, "bold")).pack(side="left")
+        if unit:
+            tk.Label(val, text=f" {unit}", bg=color, fg="white", font=(FONT, 13)).pack(side="left", pady=(10, 0))
+        tk.Label(card, text=sub, bg=color, fg="white", font=(FONT, 9), anchor="w").pack(fill="x")
+        return card
 
-        bar = ttk.Frame(self.root, padding=(8, 0))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="◀ Önceki", command=lambda: self._change_page(-1)).pack(side="left")
-        self.page_var = tk.StringVar()
-        ttk.Label(bar, textvariable=self.page_var, width=26, anchor="center").pack(side="left", padx=6)
-        ttk.Button(bar, text="Sonraki ▶", command=lambda: self._change_page(1)).pack(side="left")
-        ttk.Button(bar, text="Yeni Sayfa", command=self._add_page).pack(side="left", padx=(12, 0))
-        ttk.Button(bar, text="Kaydet", command=self._save_all).pack(side="right")
-        ttk.Button(bar, text="CSV Dışa Aktar", command=self._export_csv).pack(side="right", padx=6)
-        ttk.Button(bar, text="Bildirimleri Kontrol Et", command=self._check_now).pack(side="right", padx=6)
+    def _action_card(self, parent, title, desc, cmd, color):
+        card = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
+        tk.Frame(card, bg=color, height=4).pack(fill="x")
+        body = tk.Frame(card, bg=C["card"], padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=title, bg=C["card"], fg=C["text"], font=(FONT, 13, "bold")).pack(anchor="w", pady=(4, 4))
+        tk.Label(body, text=desc, bg=C["card"], fg=C["muted"], font=(FONT, 9),
+                 wraplength=230, justify="left", anchor="w").pack(anchor="w", fill="x")
+        self._btn(body, "+ İŞLEM YAP", cmd, "outline").pack(anchor="e", pady=(14, 0))
+        return card
 
-        footer = ttk.Frame(self.root, padding=(8, 6))
-        footer.pack(side="bottom", fill="x")
-        self.status_var = tk.StringVar(value="Hazır")
-        self.total_var = tk.StringVar()
-        ttk.Label(footer, textvariable=self.status_var).pack(side="left")
-        ttk.Label(footer, textvariable=self.total_var, font=("Segoe UI", 10, "bold")).pack(side="right")
+    def _notification_table(self, parent, entries):
+        card = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
+        card.pack(fill="x", pady=(0, 10))
+        for c in range(4):
+            card.columnconfigure(c, weight=[2, 1, 4, 2][c])
+        for c, text in enumerate(["BAŞLIK", "TÜR", "MESAJ", "GÖNDERİM TARİHİ"]):
+            tk.Label(card, text=text, bg=C["head"], fg=C["muted"], font=(FONT, 8, "bold"),
+                     anchor="w").grid(row=0, column=c, sticky="we", padx=14, pady=9)
+        if not entries:
+            tk.Label(card, text="Henüz bildirim yok.", bg=C["card"], fg=C["muted"],
+                     font=(FONT, 10), anchor="w").grid(row=1, column=0, columnspan=4, sticky="we", padx=14, pady=14)
+            return
+        for r, e in enumerate(entries, start=1):
+            tk.Label(card, text="Ödeme Hatırlatıcısı", bg=C["card"], fg=C["text"], font=(FONT, 10),
+                     anchor="w").grid(row=r, column=0, sticky="we", padx=14, pady=9)
+            tk.Label(card, text="Bildirim", bg="#E6F1FF", fg=C["blue"], font=(FONT, 8, "bold"),
+                     padx=8, pady=2).grid(row=r, column=1, sticky="w", padx=14)
+            tk.Label(card, text=e.get("msg", ""), bg=C["card"], fg=C["text"], font=(FONT, 10),
+                     anchor="w", justify="left", wraplength=520).grid(row=r, column=2, sticky="we", padx=14)
+            tk.Label(card, text=e.get("time", ""), bg=C["card"], fg=C["muted"], font=(FONT, 9),
+                     anchor="w").grid(row=r, column=3, sticky="we", padx=14)
 
-        log_frame = ttk.LabelFrame(self.root, text="Son Bildirimler", padding=4)
-        log_frame.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
-        self.log_list = tk.Listbox(log_frame, height=4)
-        self.log_list.pack(fill="x")
+    # ----- Bildirimler -----
+    def show_notifications(self):
+        self.view = "notifications"
+        self._clear_content(scroll=True)
+        self._set_nav("notifications")
+        self._header("Bildirimler", [("Kontrolü Çalıştır", self.run_check, "primary")],
+                     subtitle="Gönderilen tüm ödeme hatırlatıcıları")
+        self._notification_table(self.content, self.store.get("notifications_log", []))
 
-        self.grid_frame = ttk.Frame(self.root, padding=8)
-        self.grid_frame.pack(fill="both", expand=True)
-        self._build_grid()
+    # ----- Bölüm (Site Sakinleri) görünümü -----
+    def show_section(self):
+        self.view = "section"
+        self._clear_content()
+        self._set_nav(f"sec:{self.current_section}")
+        name = self.current_section
+        self._header(name, [
+            ("Yeni Sayfa", self.nav_add_page, "outline"),
+            ("CSV İndir", lambda: self.export_csv(all_sections=False), "outline"),
+            ("Bölümü Sil", lambda n=name: self.nav_delete_section(n), "danger"),
+        ], subtitle="Borçlu kayıtları — Ödeme Tarihi hücresine çift tıklayın")
 
-    def _build_grid(self):
+        bar = tk.Frame(self.content, bg=C["bg"])
+        bar.pack(fill="x", pady=(6, 10))
+        self._btn(bar, "◀ Önceki", lambda: self.change_page(-1), "outline").pack(side="left")
+        tk.Label(bar, textvariable=self.page_var, bg=C["bg"], fg=C["text"],
+                 font=(FONT, 10, "bold"), width=26).pack(side="left", padx=8)
+        self._btn(bar, "Sonraki ▶", lambda: self.change_page(1), "outline").pack(side="left")
+        self._btn(bar, "Kaydet", self.save_click, "primary").pack(side="right")
+        tk.Label(bar, textvariable=self.status_var, bg=C["bg"], fg=C["muted"],
+                 font=(FONT, 9)).pack(side="right", padx=12)
+        tk.Label(bar, textvariable=self.total_var, bg=C["bg"], fg=C["text"],
+                 font=(FONT, 10, "bold")).pack(side="right", padx=16)
+
+        card = tk.Frame(self.content, bg=C["card"], highlightbackground=C["line"], highlightthickness=1)
+        card.pack(fill="both", expand=True)
+        sf = ScrollFrame(card, C["card"])
+        sf.pack(fill="both", expand=True, padx=8, pady=8)
+        self._build_grid(sf.inner)
+        self._show_page()
+
+    def _build_grid(self, parent):
+        self.cells = []
         for c, col in enumerate(COLUMNS):
-            ttk.Label(self.grid_frame, text=col, font=("Segoe UI", 9, "bold")).grid(
-                row=0, column=c, padx=2, pady=2, sticky="we")
+            tk.Label(parent, text=col, bg=C["card"], fg=C["muted"], font=(FONT, 9, "bold"),
+                     anchor="w").grid(row=0, column=c, sticky="we", padx=4, pady=(4, 6))
         for r in range(ROWS_PER_PAGE):
             row_vars = {}
             for c, col in enumerate(COLUMNS):
                 var = tk.StringVar()
                 row_vars[col] = var
                 if col == "Durum":
-                    widget = ttk.Combobox(self.grid_frame, textvariable=var, values=DURUM_VALUES,
-                                          state="readonly", width=WIDTHS[c])
+                    w = ttk.Combobox(parent, textvariable=var, values=DURUM_VALUES,
+                                     state="readonly", width=WIDTHS[c])
                 else:
-                    widget = ttk.Entry(self.grid_frame, textvariable=var, width=WIDTHS[c])
-                widget.grid(row=r + 1, column=c, padx=1, pady=1, sticky="we")
+                    w = tk.Entry(parent, textvariable=var, width=WIDTHS[c], relief="solid", bd=1,
+                                 bg=C["card"], font=(FONT, 10))
+                w.grid(row=r + 1, column=c, sticky="we", padx=4, pady=3, ipady=2)
                 if col == "Ödeme Tarihi":
-                    widget.bind("<Double-Button-1>",
-                                lambda e, v=var, idx=r: self._open_date_picker(v, idx))
+                    w.bind("<Double-Button-1>", lambda e, v=var, idx=r: self._open_date_picker(v, idx))
             self.cells.append(row_vars)
-        for c, w in enumerate(WIDTHS):
-            self.grid_frame.columnconfigure(c, weight=1 if c in (0, 6) else 0)
+        for c in range(len(COLUMNS)):
+            parent.columnconfigure(c, weight=1 if c in (0, 6) else 0)
 
     def _show_page(self):
         name = self._current_page_name()
@@ -633,12 +1094,6 @@ class BorcTakipApp:
         pages[name] = new_rows + rows[ROWS_PER_PAGE:]
         self._update_totals()
 
-    def _save_all(self):
-        self._save_current_page()
-        self.store["city"] = self.city_var.get()
-        save_store(self.store)
-        self.status_var.set(f"Kaydedildi: {datetime.datetime.now():%H:%M:%S}")
-
     def _update_totals(self):
         total = 0.0
         for name in self._page_names():
@@ -648,7 +1103,7 @@ class BorcTakipApp:
                 total += parse_amount_safe(row.get("Tutar (TL)"))
         self.total_var.set(f"Toplam açık tutar: {format_tl(total)}")
 
-    def _change_page(self, delta):
+    def change_page(self, delta):
         self._save_current_page()
         names = self._page_names()
         new_index = self.page_index + delta
@@ -656,16 +1111,17 @@ class BorcTakipApp:
             self.page_index = new_index
             self._show_page()
 
-    def _add_page(self):
-        self._save_current_page()
-        pages = self._section()["pages"]
-        n = len(pages) + 1
-        while f"Sayfa {n}" in pages:
-            n += 1
-        pages[f"Sayfa {n}"] = [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
-        self.page_index = len(self._page_names()) - 1
-        self._show_page()
+    def save_click(self):
+        self._save_all()
+        self.status_var.set(f"Kaydedildi: {datetime.datetime.now():%H:%M:%S}")
 
+    def _save_all(self):
+        if self.view == "section" and self.cells:
+            self._save_current_page()
+        self.store["city"] = self.city_var.get()
+        save_store(self.store)
+
+    # ----- tarih seçici ve toplu ekleme -----
     def _open_date_picker(self, var, row_index):
         self._picker_row = row_index
         DatePickerDialog(self.root, var.get(), on_select=var.set,
@@ -692,7 +1148,7 @@ class BorcTakipApp:
                 while f"Sayfa {n}" in pages:
                     n += 1
                 name = f"Sayfa {n}"
-                pages[name] = [{c: "" for c in COLUMNS} for _ in range(ROWS_PER_PAGE)]
+                pages[name] = default_rows()
                 slots = [(name, i) for i in range(ROWS_PER_PAGE)]
             page_name, idx = slots.pop(0)
             row = {c: "" for c in COLUMNS}
@@ -704,23 +1160,42 @@ class BorcTakipApp:
             pages[page_name][idx] = row
             if first_page is None:
                 first_page = page_name
+        save_store(self.store)
         if first_page is not None:
             self.page_index = self._page_names().index(first_page)
-        save_store(self.store)
         self._show_page()
-        self.status_var.set(f"{len(items)} ödeme tarihi eklendi.")
+        messagebox.showinfo("Ödeme Tarihleri", f"{len(items)} ödeme tarihi eklendi.", parent=self.root)
 
+    # ----- dışa aktarma -----
+    def export_csv(self, all_sections=False):
+        self._leave_view()
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
+                                            filetypes=[("CSV dosyası", "*.csv")],
+                                            initialfile="borclar.csv")
+        if not path:
+            self._refresh_view()
+            return
+        sections = self.table_names() if all_sections else [self.current_section]
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow(["Bölüm", "Sayfa"] + COLUMNS)
+                for sec in sections:
+                    for name in self._page_names(sec):
+                        for row in self._section(sec)["pages"][name]:
+                            if any(str(row.get(c, "")).strip() for c in COLUMNS):
+                                writer.writerow([sec, name] + [row.get(c, "") for c in COLUMNS])
+            messagebox.showinfo("Dışa Aktar", f"Dosya kaydedildi:\n{path}", parent=self.root)
+        except OSError as exc:
+            messagebox.showerror("Hata", f"Dosya yazılamadı:\n{exc}", parent=self.root)
+        self._refresh_view()
+
+    # ----- hava durumu, namaz vakitleri, bildirim kontrolü -----
     def _on_city_change(self):
         self.store["city"] = self.city_var.get()
         save_store(self.store)
         self._load_info_async()
 
-    def _refresh_log(self):
-        self.log_list.delete(0, tk.END)
-        for entry in self.store.get("notifications_log", [])[:10]:
-            self.log_list.insert(tk.END, f"{entry.get('time', '')}   {entry.get('msg', '')}")
-
-    # ---------- arka plan işleri ----------
     def _load_info_async(self):
         city = self.city_var.get()
         self.weather_var.set("Hava durumu yükleniyor...")
@@ -763,39 +1238,23 @@ class BorcTakipApp:
         self._load_info_async()
         self.root.after(30 * 60_000, self._periodic_weather)
 
+    def run_check(self):
+        self._save_all()
+        prompt_notification_permission_if_needed(parent=self.root)
+        check_notifications(parent=self.root)
+        self.store = load_store()
+        self._update_bell()
+        self._refresh_view()
+
     def _startup_notifications(self):
         try:
             prompt_notification_permission_if_needed(parent=self.root)
-            check_notifications(interactive_permission=False, parent=None)
-            self._sync_from_disk()
+            check_notifications(parent=None)
+            self.store = load_store()
+            self._update_bell()
+            self._refresh_view()
         except Exception:
             write_crash_log(traceback.format_exc())
-
-    def _check_now(self):
-        self._save_current_page()
-        save_store(self.store)
-        check_notifications(interactive_permission=True, parent=self.root)
-        self._sync_from_disk()
-        self._show_page()
-
-    def _export_csv(self):
-        self._save_current_page()
-        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
-                                            filetypes=[("CSV dosyası", "*.csv")],
-                                            initialfile="borclar.csv")
-        if not path:
-            return
-        try:
-            with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.writer(f, delimiter=";")
-                writer.writerow(["Sayfa"] + COLUMNS)
-                for name in self._page_names():
-                    for row in self._section()["pages"][name]:
-                        if any(str(row.get(c, "")).strip() for c in COLUMNS):
-                            writer.writerow([name] + [row.get(c, "") for c in COLUMNS])
-            messagebox.showinfo("Dışa Aktar", f"Dosya kaydedildi:\n{path}", parent=self.root)
-        except OSError as exc:
-            messagebox.showerror("Hata", f"Dosya yazılamadı:\n{exc}", parent=self.root)
 
     def on_close(self):
         try:
