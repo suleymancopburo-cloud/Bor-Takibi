@@ -137,4 +137,5 @@ def fetch_weather_tr(city):
     lat, lon = TURKEY_CITIES.get(city, TURKEY_CITIES["Karaman"])
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-        "&current=temperature_2m,weather_code&timezone=Europe
+        "&current=temperature_2m,weather_code&timezone=Europe/Istanbul"
+    )
