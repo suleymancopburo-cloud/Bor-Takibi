@@ -389,3 +389,5 @@ def check_notifications(interactive_permission=False, parent=None):
 
 
 class DatePickerDialog(tk.Toplevel):
+    def __init__(self, parent, current_value, on_select, on_bulk_insert=None):
+        super().__init__(parent)
