@@ -388,4 +388,4 @@ def check_notifications(interactive_permission=False, parent=None):
         messagebox.showinfo("Bildirim Kontrolü", "Bugün veya yakın tarihte hatırlatılacak ödeme bulunamadı.", parent=parent)
 
 
-class DatePickerDialog(
+class DatePickerDialog(tk.Toplevel):
