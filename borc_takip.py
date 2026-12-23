@@ -583,4 +583,4 @@ class SectionWindow(tk.Toplevel):
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        widths = [24, 15, 13, 14, 18, 13,
+        widths = [24, 15, 13, 14, 18, 13,28]
